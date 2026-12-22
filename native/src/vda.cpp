@@ -561,10 +561,14 @@ vda_status VDA_CALL vda_infer_stream_bgra8_f32(
             vda_native::TemporalFrameCache* output_modules[4] = {
                 &output->modules[0], &output->modules[1],
                 &output->modules[2], &output->modules[3]};
-            return context->dpt->forward_stream(
-                context->encoder->forward(
-                    image, 1, network_size, network_size),
-                history, output_modules);
+            vda_native::FeatureMap depth;
+            context->vulkan->run_graph([&] {
+                depth = context->dpt->forward_stream(
+                    context->encoder->forward(
+                        image, 1, network_size, network_size),
+                    history, output_modules);
+            });
+            return depth;
         };
 
         if (context->stream_cache.empty()) {
