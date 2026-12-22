@@ -1,11 +1,19 @@
 #pragma once
 
-#include "vulkan.h"
+#include <functional>
 #include <inferbridge/native_harness_int8_workspace.h>
+#include <inferbridge/native_harness_precision.h>
+#include "vulkan.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <unordered_map>
 
 namespace vda_native {
+
+#include <inferbridge/vulkan/operators/convolution_kernels.h>
+#include <inferbridge/vulkan/operators/attention_kernels.h>
+#include <inferbridge/vulkan/operators/linear_kernels.h>
 
 class VulkanOperators {
 public:
@@ -51,8 +59,6 @@ public:
         const VulkanBuffer& qkv,
         std::uint32_t tokens,
         std::uint32_t heads,
-        VulkanBuffer* score_scratch = nullptr,
-        bool half_scores = false,
         std::uint32_t batches = 1);
 
     void prepare_tokens(
@@ -80,21 +86,15 @@ public:
         std::uint32_t batches = 1);
 
     void conv2d(
-        VulkanBuffer& output,
-        const VulkanBuffer& input,
-        const VulkanBuffer& weight,
-        const VulkanBuffer& bias,
-        std::uint32_t input_width,
-        std::uint32_t input_height,
-        std::uint32_t input_channels,
-        std::uint32_t output_channels,
-        std::uint32_t kernel,
-        std::uint32_t stride,
-        std::uint32_t padding,
-        bool has_bias,
-        bool block8 = false,
-        bool half_weight = false,
-        std::uint32_t batches = 1);
+        VulkanBuffer& output, const VulkanBuffer& input,
+        const VulkanBuffer& weight, const VulkanBuffer& bias,
+        std::uint32_t input_width, std::uint32_t input_height,
+        std::uint32_t input_channels, std::uint32_t output_channels,
+        std::uint32_t kernel, std::uint32_t stride,
+        std::uint32_t padding, bool has_bias, bool half_weight = false,
+        std::uint32_t batches = 1,
+        std::uint32_t activation = 0u,
+        const VulkanBuffer* residual = nullptr);
 
     void conv_transpose_nonoverlap(
         VulkanBuffer& output,
@@ -136,45 +136,23 @@ public:
 
 private:
     VulkanContext& context_;
-    inferbridge::native::Int8ActivationWorkspace<VulkanBuffer> int8_workspace_;
+    ConvolutionKernels convolution_;
+    LinearKernels linear_kernels_;
+    AttentionKernels attention_kernels_;
     VulkanPipeline linear_;
     VulkanPipeline linear16_;
-    VulkanPipeline linear_half_;
-    VulkanPipeline linear16_half_;
     VulkanPipeline linear_vec4_;
-    VulkanPipeline linear_vec4_half_;
     VulkanPipeline linear_vec8_;
-    VulkanPipeline linear_vec8_half_;
     VulkanPipeline linear_vec16_;
-    VulkanPipeline linear_vec16_half_;
-    VulkanPipeline quantize_rows_int8_;
-    VulkanPipeline linear_int8_tiled_;
     VulkanPipeline gelu_;
     VulkanPipeline layer_norm_;
     VulkanPipeline add_scaled_;
-    VulkanPipeline bmm_;
-    VulkanPipeline bmm_score_half_;
-    VulkanPipeline bmm_value_half_;
-    VulkanPipeline softmax_lastdim_;
-    VulkanPipeline softmax_lastdim_half_;
     VulkanPipeline prepare_tokens_;
     VulkanPipeline position_bicubic_;
     VulkanPipeline add_position_;
     VulkanPipeline add_;
     VulkanPipeline project_tokens_;
     VulkanPipeline project_tokens_half_;
-    VulkanPipeline conv2d_;
-    VulkanPipeline conv2d8_;
-    VulkanPipeline conv2d_half_;
-    VulkanPipeline conv2d8_half_;
-    VulkanPipeline conv2d_pointwise_gemm_;
-    VulkanPipeline conv2d_pointwise_gemm_half_;
-    VulkanPipeline conv2d8_tiled16x8_;
-    VulkanPipeline conv2d8_tiled16x8_half_;
-    VulkanPipeline conv2d_implicit_gemm_;
-    VulkanPipeline conv2d_implicit_gemm_half_;
-    VulkanPipeline conv_transpose_nonoverlap_;
-    VulkanPipeline conv_transpose_nonoverlap_half_;
     VulkanPipeline bilinear_align_true_;
     VulkanPipeline bilinear_align_true_image_;
     VulkanPipeline relu_;

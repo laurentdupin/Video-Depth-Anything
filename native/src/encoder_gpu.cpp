@@ -36,7 +36,6 @@ VdaGpuEncoder::VdaGpuEncoder(
     blocks_ = config.blocks;
     std::copy(config.captures.begin(), config.captures.end(), capture_);
     linear_half_weight_ = weights_.select_fp16(false);
-    linear_tile_selected_ = true;
     if (weights_.uses_int8_weights()) {
         linear_block16_ = false;
         linear_half_weight_ = false;
@@ -47,129 +46,6 @@ VdaGpuEncoder::VdaGpuEncoder(
             std::uint64_t(1370) * embedding_) {
         throw std::runtime_error("encoder tensor dimensions do not match");
     }
-}
-
-void VdaGpuEncoder::select_linear_tile() {
-    constexpr std::uint32_t rows = 64;
-    const VkDeviceSize work_bytes =
-        std::uint64_t(rows) * embedding_ * 4 * sizeof(float);
-    VulkanBuffer left = context_.create_device_buffer(work_bytes);
-    VulkanBuffer right = context_.create_device_buffer(work_bytes);
-    const auto selected_weight = [&](
-        const std::string& name,
-        bool half_weight) -> const VulkanBuffer& {
-        const GpuTensor& tensor = weights_.tensor(name);
-        return half_weight ? tensor.half_buffer : tensor.buffer;
-    };
-    const auto run = [&](bool block16, bool half_weight) {
-        const auto start = std::chrono::steady_clock::now();
-        context_.batch([&] {
-            operators_.linear(
-                right,
-                left,
-                selected_weight(
-                    block_name(0, ".attn.qkv.weight"), half_weight),
-                buffer(weights_, block_name(0, ".attn.qkv.bias")),
-                rows,
-                embedding_,
-                embedding_ * 3,
-                false,
-                block16,
-                half_weight);
-            operators_.linear(
-                left,
-                right,
-                selected_weight(
-                    block_name(0, ".attn.proj.weight"), half_weight),
-                buffer(weights_, block_name(0, ".attn.proj.bias")),
-                rows,
-                embedding_,
-                embedding_,
-                false,
-                block16,
-                half_weight);
-            operators_.linear(
-                right,
-                left,
-                selected_weight(
-                    block_name(0, ".mlp.fc1.weight"), half_weight),
-                buffer(weights_, block_name(0, ".mlp.fc1.bias")),
-                rows,
-                embedding_,
-                embedding_ * 4,
-                true,
-                block16,
-                half_weight);
-            operators_.linear(
-                left,
-                right,
-                selected_weight(
-                    block_name(0, ".mlp.fc2.weight"), half_weight),
-                buffer(weights_, block_name(0, ".mlp.fc2.bias")),
-                rows,
-                embedding_ * 4,
-                embedding_,
-                false,
-                block16,
-                half_weight);
-        });
-        return std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - start).count();
-    };
-    struct Candidate {
-        bool block16;
-        bool half_weight;
-        std::array<double, 3> samples{};
-    };
-    std::array<Candidate, 4> candidates{{
-        {false, false, {}},
-        {true, false, {}},
-        {false, true, {}},
-        {true, true, {}},
-    }};
-    for (Candidate& candidate : candidates) {
-        run(candidate.block16, candidate.half_weight);
-    }
-    for (std::size_t sample = 0;
-         sample < candidates[0].samples.size();
-         ++sample) {
-        if ((sample & 1u) == 0) {
-            for (Candidate& candidate : candidates) {
-                candidate.samples[sample] =
-                    run(candidate.block16, candidate.half_weight);
-            }
-        } else {
-            for (auto candidate = candidates.rbegin();
-                 candidate != candidates.rend();
-                 ++candidate) {
-                candidate->samples[sample] =
-                    run(candidate->block16, candidate->half_weight);
-            }
-        }
-    }
-    Candidate* best_fp32 = nullptr;
-    Candidate* best_half = nullptr;
-    double best_fp32_time = 0.0;
-    double best_half_time = 0.0;
-    for (Candidate& candidate : candidates) {
-        std::sort(candidate.samples.begin(), candidate.samples.end());
-        const double median =
-            candidate.samples[candidate.samples.size() / 2];
-        Candidate*& best =
-            candidate.half_weight ? best_half : best_fp32;
-        double& best_time =
-            candidate.half_weight ? best_half_time : best_fp32_time;
-        if (best == nullptr || median < best_time) {
-            best = &candidate;
-            best_time = median;
-        }
-    }
-    Candidate* best = weights_.select_fp16(
-        best_half_time < best_fp32_time * 0.96) ? best_half : best_fp32;
-    linear_block16_ = best->block16;
-    linear_half_weight_ = best->half_weight;
-    weights_.retain_transformer_precision(linear_half_weight_);
-    linear_tile_selected_ = true;
 }
 
 const VulkanBuffer& VdaGpuEncoder::linear_weight(
@@ -195,81 +71,6 @@ void VdaGpuEncoder::linear(
     }
 }
 
-bool VdaGpuEncoder::select_half_attention(
-    const VulkanBuffer& current,
-    VulkanBuffer& normalized,
-    VulkanBuffer& qkv,
-    VulkanBuffer& attention,
-    std::uint32_t tokens) {
-    context_.batch([&] {
-        operators_.layer_norm(
-            normalized,
-            current,
-            buffer(weights_, block_name(0, ".norm1.weight")),
-            buffer(weights_, block_name(0, ".norm1.bias")),
-            tokens,
-            embedding_,
-            1.0e-6f);
-        operators_.linear(
-            qkv,
-            normalized,
-            linear_weight(block_name(0, ".attn.qkv.weight")),
-            buffer(weights_, block_name(0, ".attn.qkv.bias")),
-            tokens,
-            embedding_,
-            embedding_ * 3,
-            false,
-            linear_block16_,
-            linear_half_weight_);
-    });
-
-    VulkanBuffer fp32_scratch = context_.create_device_buffer(
-        std::uint64_t(heads_) * tokens * tokens * sizeof(float));
-    VulkanBuffer half_scratch = context_.create_device_buffer(
-        std::uint64_t(heads_) * tokens *
-        ((std::uint64_t(tokens) + 1) / 2) *
-        sizeof(std::uint32_t));
-    const std::uint32_t repetitions =
-        tokens < 256 ? 8 : (tokens < 768 ? 4 : 2);
-    const auto run = [&](bool half_scores) {
-        VulkanBuffer& scratch =
-            half_scores ? half_scratch : fp32_scratch;
-        const auto start = std::chrono::steady_clock::now();
-        context_.batch([&] {
-            for (std::uint32_t repetition = 0;
-                 repetition < repetitions;
-                 ++repetition) {
-                operators_.attention_head64(
-                    attention,
-                    qkv,
-                    tokens,
-                    heads_,
-                    &scratch,
-                    half_scores);
-            }
-        });
-        return std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - start).count();
-    };
-    run(false);
-    run(true);
-    std::array<double, 3> fp32_samples{};
-    std::array<double, 3> half_samples{};
-    for (std::size_t sample = 0; sample < fp32_samples.size(); ++sample) {
-        if ((sample & 1u) == 0) {
-            fp32_samples[sample] = run(false);
-            half_samples[sample] = run(true);
-        } else {
-            half_samples[sample] = run(true);
-            fp32_samples[sample] = run(false);
-        }
-    }
-    std::sort(fp32_samples.begin(), fp32_samples.end());
-    std::sort(half_samples.begin(), half_samples.end());
-    return half_samples[half_samples.size() / 2] <
-        fp32_samples[fp32_samples.size() / 2] * 0.99;
-}
-
 EncoderOutput VdaGpuEncoder::forward_batch(
     const VulkanBuffer& image,
     std::uint32_t frames,
@@ -284,9 +85,6 @@ EncoderOutput VdaGpuEncoder::forward_batch(
     const std::uint32_t patch_height = height / 14;
     const std::uint32_t tokens =
         patch_width * patch_height + 1;
-    if (!linear_tile_selected_) {
-        select_linear_tile();
-    }
     const std::uint64_t token_elements =
         std::uint64_t(frames) * tokens * embedding_;
     const VkDeviceSize token_bytes = token_elements * sizeof(float);
@@ -313,16 +111,6 @@ EncoderOutput VdaGpuEncoder::forward_batch(
             embedding_,
             frames);
     });
-    const bool half_attention = weights_.uses_int8_weights()
-        ? false : weights_.select_fp16(false);
-    const VkDeviceSize attention_score_bytes = half_attention
-        ? std::uint64_t(frames) * heads_ * tokens *
-            ((std::uint64_t(tokens) + 1) / 2) *
-            sizeof(std::uint32_t)
-        : std::uint64_t(frames) * heads_ *
-            tokens * tokens * sizeof(float);
-    VulkanBuffer attention_scores =
-        context_.create_device_buffer(attention_score_bytes);
 
     EncoderOutput result;
     result.features.reserve(4);
@@ -361,8 +149,6 @@ EncoderOutput VdaGpuEncoder::forward_batch(
                 qkv,
                 tokens,
                 heads_,
-                &attention_scores,
-                half_attention,
                 frames);
             linear(query, attention,
                 block_name(block, ".attn.proj.weight"),

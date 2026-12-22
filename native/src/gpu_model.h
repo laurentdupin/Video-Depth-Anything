@@ -32,7 +32,10 @@ public:
     void retain_dpt_precision(bool half_weight);
     std::size_t tensor_count() const { return tensors_.size(); }
     bool select_fp16(bool automatic_choice) const {
-        if (precision_ == inferbridge::native::Precision::int8) return false;
+        if (uses_int8_weights()) {
+            return inferbridge::native::uses_half_weights(
+                precision_, context_);
+        }
         return inferbridge::native::select_fp16_weights(
             precision_, automatic_choice);
     }

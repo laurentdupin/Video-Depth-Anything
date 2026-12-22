@@ -74,7 +74,8 @@ int main(int argc, char** argv) {
         vda_native::GpuModel weights(model_file, context);
         vda_native::VulkanOperators operators(context);
         vda_native::TemporalGpu temporal(
-            context, weights, operators);
+            context, weights, operators,
+            vda_native::model_config(VDA_MODEL_VITS_RELATIVE_32_FRAMES));
         vda_native::FeatureMap input{
             context.create_device_buffer(count * sizeof(float)),
             width, height, channels, frames};

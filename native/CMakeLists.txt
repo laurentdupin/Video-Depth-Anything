@@ -57,14 +57,9 @@ if(VDA_WITH_VULKAN)
             DEPENDS
                 "${SOURCE}" ${INFERBRIDGE_MODEL_SHADER_DEPENDENCIES}
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/indexing.h"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_pointwise_gemm_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_tiled_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_implicit_gemm_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_vec4_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/project_tokens_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv_transpose_nonoverlap_common.glsl"
             VERBATIM)
         add_custom_command(
             OUTPUT "${HEADER}"
@@ -72,10 +67,10 @@ if(VDA_WITH_VULKAN)
                 "-DINPUT=${SPIRV}"
                 "-DOUTPUT=${HEADER}"
                 "-DVARIABLE=vda_${NAME}_spv"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                -P "${INFERBRIDGE_EMBED_SCRIPT}"
             DEPENDS
                 "${SPIRV}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                "${INFERBRIDGE_EMBED_SCRIPT}"
             VERBATIM)
         set(VDA_SHADER_HEADERS
             ${VDA_SHADER_HEADERS} "${HEADER}" PARENT_SCOPE)
@@ -83,33 +78,29 @@ if(VDA_WITH_VULKAN)
 
     foreach(SHADER
             add_scaled add add_position bilinear_align_true
-            bilinear_align_true_image bmm bmm_score_half
-            bmm_value_half conv2d conv2d8 conv2d_half conv2d8_half
-            conv2d_pointwise_gemm conv2d_pointwise_gemm_half
-            conv2d8_tiled16x8 conv2d8_tiled16x8_half
-            conv2d_implicit_gemm conv2d_implicit_gemm_half
-            conv_transpose_nonoverlap conv_transpose_nonoverlap_half
-            elementwise gelu layer_norm linear linear16 linear_half linear16_half
-            linear_vec4 linear_vec4_half linear_vec8 linear_vec8_half
-            linear_vec16 linear_vec16_half
+            bilinear_align_true_image
+            elementwise gelu layer_norm linear linear16
+            linear_vec4 linear_vec8
+            linear_vec16
             prepare_tokens position_bicubic project_tokens
-            project_tokens_half relu softmax_lastdim
-            softmax_lastdim_half temporal_attention
+            project_tokens_half relu
+            temporal_attention
             temporal_attention_stream temporal_geglu
             temporal_group_norm temporal_output temporal_position
             temporal_position_offset
-            temporal_split_position
             temporal_transpose preprocess_texture resize_depth
             reduce_minmax normalize_depth_image copy_depth_image)
         vda_compile_shader(${SHADER})
     endforeach()
-    foreach(SHARED_SHADER quantize_rows_int8 linear_int8_tiled)
-        inferbridge_compile_native_support_shader(
-            NAME "${SHARED_SHADER}" PREFIX vda
-            GENERATED_DIR "${VDA_GENERATED_DIR}"
-            EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-            OUT_VAR VDA_SHADER_HEADERS)
-    endforeach()
+    inferbridge_compile_convolution_shaders(
+        PREFIX vda GENERATED_DIR "${VDA_GENERATED_DIR}"
+        OUT_VAR VDA_SHADER_HEADERS)
+    inferbridge_compile_linear_shaders(
+        PREFIX vda GENERATED_DIR "${VDA_GENERATED_DIR}"
+        OUT_VAR VDA_SHADER_HEADERS)
+    inferbridge_compile_attention_shaders(
+        PREFIX vda GENERATED_DIR "${VDA_GENERATED_DIR}"
+        OUT_VAR VDA_SHADER_HEADERS)
 endif()
 
 add_library(video_depth_anything_native SHARED

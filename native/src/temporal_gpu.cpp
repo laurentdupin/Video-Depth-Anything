@@ -8,7 +8,6 @@
 #include "temporal_output_spv.h"
 #include "temporal_position_spv.h"
 #include "temporal_position_offset_spv.h"
-#include "temporal_split_position_spv.h"
 #include "temporal_transpose_spv.h"
 
 #include <algorithm>
@@ -31,6 +30,15 @@ std::uint64_t feature_count(const FeatureMap& feature) {
 }
 
 }  // namespace
+
+TemporalSlot::TemporalSlot(std::shared_ptr<TemporalHistory> history)
+    : history_(std::move(history)) {
+    if (history_->free.empty()) {
+        throw std::runtime_error("the temporal history is full");
+    }
+    index_ = history_->free.back();
+    history_->free.pop_back();
+}
 
 TemporalGpu::TemporalGpu(
     VulkanContext& context,
@@ -55,15 +63,12 @@ TemporalGpu::TemporalGpu(
       position_offset_(context.create_pipeline(
           vda_temporal_position_offset_spv,
           vda_temporal_position_offset_spv_size, 3, 16)),
-      split_position_(context.create_pipeline(
-          vda_temporal_split_position_spv,
-          vda_temporal_split_position_spv_size, 4, 12)),
       attention_(context.create_pipeline(
           vda_temporal_attention_spv,
           vda_temporal_attention_spv_size, 4, 16)),
       attention_stream_(context.create_pipeline(
           vda_temporal_attention_stream_spv,
-          vda_temporal_attention_stream_spv_size, 4, 20)),
+          vda_temporal_attention_stream_spv_size, 4, 48)),
       geglu_(context.create_pipeline(
           vda_temporal_geglu_spv,
           vda_temporal_geglu_spv_size, 2, 8)),
@@ -80,7 +85,6 @@ TemporalGpu::TemporalGpu(
     transpose_.set_debug_name("temporal_transpose");
     position_.set_debug_name("temporal_position");
     position_offset_.set_debug_name("temporal_position_offset");
-    split_position_.set_debug_name("temporal_split_position");
     attention_.set_debug_name("temporal_attention");
     attention_stream_.set_debug_name("temporal_attention_stream");
     geglu_.set_debug_name("temporal_geglu");
@@ -179,7 +183,9 @@ FeatureMap TemporalGpu::forward_impl(
     }
     if (streaming) {
         for (const TemporalFrameCache* cache : *history) {
-            if (!cache || cache->width != input.width ||
+            if (!cache || !cache->slot ||
+                cache->slot->history() != histories_[module_index] ||
+                cache->width != input.width ||
                 cache->height != input.height ||
                 cache->channels != input.channels) {
                 throw std::invalid_argument(
@@ -197,6 +203,21 @@ FeatureMap TemporalGpu::forward_impl(
     const std::uint64_t count = feature_count(input);
     const VkDeviceSize bytes = count * sizeof(float);
     const std::string base = prefix(module_index);
+    if (streaming) {
+        std::shared_ptr<TemporalHistory>& stored = histories_[module_index];
+        if (!stored || stored->frame_bytes != bytes * 2) {
+            stored = std::make_shared<TemporalHistory>();
+            stored->frame_bytes = bytes * 2;
+            for (VulkanBuffer& buffer : stored->rows) {
+                buffer = context_.create_device_buffer(
+                    bytes * 2 * TemporalHistory::slots);
+            }
+            for (std::uint32_t slot = TemporalHistory::slots; slot-- > 0;) {
+                stored->free.push_back(slot);
+            }
+        }
+        output_cache->slot = std::make_unique<TemporalSlot>(stored);
+    }
     VulkanBuffer frame_spatial =
         context_.create_device_buffer(bytes);
     struct Shape {
@@ -252,9 +273,8 @@ FeatureMap TemporalGpu::forward_impl(
         std::uint64_t(attention_frames) * spatial * channels;
     const VkDeviceSize attention_bytes =
         attention_count * sizeof(float);
-    VulkanBuffer combined =
-        cached_stream
-        ? context_.create_device_buffer(attention_bytes * 2)
+    VulkanBuffer key_value = streaming
+        ? context_.create_device_buffer(bytes * 2)
         : VulkanBuffer{};
     VulkanBuffer positioned = cached_stream
         ? VulkanBuffer{}
@@ -268,10 +288,12 @@ FeatureMap TemporalGpu::forward_impl(
             cached_stream
             ? std::uint64_t(spatial) * channels * sizeof(float)
             : attention_bytes);
-    VulkanBuffer key =
-        context_.create_device_buffer(attention_bytes);
-    VulkanBuffer value =
-        context_.create_device_buffer(attention_bytes);
+    VulkanBuffer key = cached_stream
+        ? VulkanBuffer{}
+        : context_.create_device_buffer(attention_bytes);
+    VulkanBuffer value = cached_stream
+        ? VulkanBuffer{}
+        : context_.create_device_buffer(attention_bytes);
     VulkanBuffer attended =
         context_.create_device_buffer(bytes);
     VulkanBuffer attention_output =
@@ -301,45 +323,16 @@ FeatureMap TemporalGpu::forward_impl(
             block + "attention_blocks." +
             std::to_string(attention) + ".";
         if (streaming) {
-            output_cache->key_value[attention] =
-                context_.create_device_buffer(bytes * 2);
             operators_.linear(
-                output_cache->key_value[attention], normalized,
+                key_value, normalized,
                 key_value_weight_[module_index][attention], zero_bias_,
                 spatial, channels, channels * 2, false);
+            context_.copy(
+                histories_[module_index]->rows[attention],
+                output_cache->slot->index() * bytes * 2,
+                key_value, 0, bytes * 2);
         }
         if (cached_stream) {
-            VulkanBuffer frame_order =
-                context_.create_device_buffer(attention_bytes * 2);
-            for (std::size_t index = 0;
-                 index < history->size(); ++index) {
-                context_.copy(
-                    frame_order,
-                    static_cast<VkDeviceSize>(index) * bytes * 2,
-                    (*history)[index]->key_value[attention],
-                    0, bytes * 2);
-            }
-            context_.copy(
-                frame_order, 31 * bytes * 2,
-                output_cache->key_value[attention], 0, bytes * 2);
-            const Shape join_shape{
-                32, channels * 2, spatial, 1};
-            context_.dispatch(
-                transpose_,
-                {&combined, &frame_order},
-                &join_shape,
-                sizeof(join_shape),
-                divide_up(
-                    static_cast<std::uint32_t>(attention_count * 2),
-                    256));
-            context_.dispatch(
-                split_position_,
-                {&key, &value, &combined,
-                 &key_value_position_[module_index][attention]},
-                &attention_shape,
-                12,
-                divide_up(
-                    static_cast<std::uint32_t>(attention_count), 256));
             operators_.linear(
                 query, normalized,
                 weight(attention_base + "to_q.weight"), zero_bias_,
@@ -385,20 +378,28 @@ FeatureMap TemporalGpu::forward_impl(
                 attention_rows, channels, channels, false);
         }
         if (cached_stream) {
-            const struct StreamAttentionShape {
+            struct StreamAttentionShape {
                 std::uint32_t sequences;
                 std::uint32_t frames;
                 std::uint32_t channels;
                 std::uint32_t heads;
-                std::uint32_t query_frame;
-            } stream_shape{
-                spatial, 32, channels, 8, 31};
+                // One byte per frame.
+                std::uint32_t slots[8];
+            } stream_shape{spatial, 32, channels, 8, {}};
+            for (std::uint32_t frame = 0; frame < 32; ++frame) {
+                const TemporalFrameCache& cache =
+                    frame < 31 ? *(*history)[frame] : *output_cache;
+                stream_shape.slots[frame / 4] |=
+                    cache.slot->index() << (frame % 4 * 8);
+            }
             context_.dispatch(
                 attention_stream_,
-                {&attended, &query_positioned, &key, &value},
+                {&attended, &query_positioned,
+                 &histories_[module_index]->rows[attention],
+                 &key_value_position_[module_index][attention]},
                 &stream_shape,
                 sizeof(stream_shape),
-                divide_up(channels, 8), 1, spatial);
+                spatial, stream_shape.heads);
         } else {
             context_.dispatch(
                 attention_,

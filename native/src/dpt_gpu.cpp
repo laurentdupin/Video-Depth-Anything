@@ -45,104 +45,9 @@ VdaGpuDpt::VdaGpuDpt(
         config.project_channels.begin(), config.project_channels.end(),
         project_channels_);
     convolution_half_weight_ = weights_.select_fp16(false);
-    convolution_block_selected_ = true;
 }
 
 VdaGpuDpt::~VdaGpuDpt() = default;
-
-void VdaGpuDpt::select_convolution_block() {
-    constexpr std::uint32_t side = 16;
-    const VkDeviceSize bytes =
-        elements(side, side, features_) * sizeof(float);
-    VulkanBuffer input = context_.create_device_buffer(bytes);
-    VulkanBuffer output = context_.create_device_buffer(bytes);
-    const GpuTensor& convolution_weight = weights_.tensor(
-        "head.scratch.refinenet4.resConfUnit2.conv1.weight");
-    const VulkanBuffer& convolution_bias = weight(
-        weights_,
-        "head.scratch.refinenet4.resConfUnit2.conv1.bias");
-    const auto run = [&](bool block8, bool half_weight) {
-        const auto start = std::chrono::steady_clock::now();
-        context_.batch([&] {
-            for (int repetition = 0; repetition < 3; ++repetition) {
-                operators_.conv2d(
-                    output,
-                    input,
-                    half_weight
-                        ? convolution_weight.half_buffer
-                        : convolution_weight.buffer,
-                    convolution_bias,
-                    side,
-                    side,
-                    features_,
-                    features_,
-                    3,
-                    1,
-                    1,
-                    true,
-                    block8,
-                    half_weight);
-            }
-        });
-        return std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - start).count();
-    };
-    struct Candidate {
-        bool block8;
-        bool half_weight;
-        std::array<double, 3> samples{};
-    };
-    std::array<Candidate, 4> candidates{{
-        {false, false, {}},
-        {true, false, {}},
-        {false, true, {}},
-        {true, true, {}},
-    }};
-    for (Candidate& candidate : candidates) {
-        run(candidate.block8, candidate.half_weight);
-    }
-    for (std::size_t sample = 0;
-         sample < candidates[0].samples.size();
-         ++sample) {
-        if ((sample & 1u) == 0) {
-            for (Candidate& candidate : candidates) {
-                candidate.samples[sample] =
-                    run(candidate.block8, candidate.half_weight);
-            }
-        } else {
-            for (auto candidate = candidates.rbegin();
-                 candidate != candidates.rend();
-                 ++candidate) {
-                candidate->samples[sample] =
-                    run(candidate->block8, candidate->half_weight);
-            }
-        }
-    }
-    Candidate* best_fp32 = nullptr;
-    Candidate* best_half = nullptr;
-    double best_fp32_time = 0.0;
-    double best_half_time = 0.0;
-    for (Candidate& candidate : candidates) {
-        std::sort(candidate.samples.begin(), candidate.samples.end());
-        const double median =
-            candidate.samples[candidate.samples.size() / 2];
-        Candidate*& best =
-            candidate.half_weight ? best_half : best_fp32;
-        double& best_time =
-            candidate.half_weight ? best_half_time : best_fp32_time;
-        if (best == nullptr || median < best_time) {
-            best = &candidate;
-            best_time = median;
-        }
-    }
-    Candidate* best = weights_.select_fp16(
-        features_ >= 256 && best_half_time < best_fp32_time * 0.96)
-        ? best_half : best_fp32;
-    convolution_block8_ = best->block8;
-    convolution_half_weight_ = best->half_weight;
-    weights_.retain_dpt_precision(convolution_half_weight_);
-    convolution_block_selected_ = true;
-}
 
 const VulkanBuffer& VdaGpuDpt::selected_weight(
     const std::string& name) const {
@@ -153,14 +58,16 @@ const VulkanBuffer& VdaGpuDpt::selected_weight(
 }
 
 FeatureMap VdaGpuDpt::conv(
-    FeatureMap&& input,
+    const FeatureMap& input,
     const std::string& weight_name,
     const std::string& bias_name,
     std::uint32_t output_channels,
     std::uint32_t kernel,
     std::uint32_t stride,
     std::uint32_t padding,
-    bool has_bias) {
+    bool has_bias,
+    std::uint32_t activation,
+    const VulkanBuffer* residual) {
     const std::uint32_t output_width =
         (input.width + 2 * padding - kernel) / stride + 1;
     const std::uint32_t output_height =
@@ -192,55 +99,37 @@ FeatureMap VdaGpuDpt::conv(
         stride,
         padding,
         has_bias,
-        convolution_block8_,
         convolution_half_weight_,
-        input.frames);
+        input.frames,
+        activation,
+        residual);
     return output;
 }
 
 FeatureMap VdaGpuDpt::residual_unit(
     FeatureMap&& input,
     const std::string& prefix) {
-    const std::uint32_t count =
-        static_cast<std::uint32_t>(
-            elements(input.width, input.height, input.channels));
-    const std::uint64_t batch_count =
-        std::uint64_t(input.frames) * count;
-    FeatureMap activated{
-        context_.create_device_buffer(batch_count * sizeof(float)),
-        input.width,
-        input.height,
-        input.channels,
-        input.frames,
-    };
-    operators_.relu(
-        activated.buffer, input.buffer,
-        static_cast<std::uint32_t>(batch_count));
-    FeatureMap first = conv(
-        std::move(activated),
+    FeatureMap output = conv(
+        input,
         prefix + ".conv1.weight",
         prefix + ".conv1.bias",
         input.channels,
         3,
         1,
         1,
-        true);
-    operators_.relu(
-        first.buffer, first.buffer,
-        static_cast<std::uint32_t>(batch_count));
-    FeatureMap second = conv(
-        std::move(first),
+        true,
+        ConvolutionKernels::input_relu | ConvolutionKernels::output_relu);
+    return conv(
+        output,
         prefix + ".conv2.weight",
         prefix + ".conv2.bias",
         input.channels,
         3,
         1,
         1,
-        true);
-    operators_.add(
-        second.buffer, second.buffer, input.buffer,
-        static_cast<std::uint32_t>(batch_count));
-    return second;
+        true,
+        0,
+        &input.buffer);
 }
 
 FeatureMap VdaGpuDpt::fusion(
@@ -314,9 +203,6 @@ FeatureMap VdaGpuDpt::forward_impl(
          (!output_cache || !output_cache[0] || !output_cache[1] ||
           !output_cache[2] || !output_cache[3]))) {
         throw std::invalid_argument("invalid DPT encoder output");
-    }
-    if (!convolution_block_selected_) {
-        select_convolution_block();
     }
     FeatureMap layers[4];
     const auto run_projections = [&] {
@@ -519,13 +405,8 @@ FeatureMap VdaGpuDpt::forward_impl(
             3,
             1,
             1,
-            true);
-        operators_.relu(
-            full.buffer,
-            full.buffer,
-            static_cast<std::uint32_t>(
-                std::uint64_t(full.frames) *
-                elements(full.width, full.height, full.channels)));
+            true,
+            ConvolutionKernels::output_relu);
         depth = conv(
             std::move(full),
             "head.scratch.output_conv2.2.weight",
@@ -534,11 +415,8 @@ FeatureMap VdaGpuDpt::forward_impl(
             1,
             1,
             0,
-            true);
-        operators_.relu(
-            depth.buffer,
-            depth.buffer,
-            depth.frames * depth.width * depth.height);
+            true,
+            ConvolutionKernels::output_relu);
     });
     };
     if (std::uint64_t(encoded.frames) * encoded.tokens > 2000) {

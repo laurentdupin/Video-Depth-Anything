@@ -84,7 +84,7 @@ class ExternalJobImpl final : public ExternalJob {
 public:
     ExternalJobImpl(std::shared_ptr<ExternalGpu> owner,
         VulkanSubmission submission,
-        std::vector<std::shared_ptr<StreamEntry>> retained,
+        std::vector<std::shared_ptr<TemporalHistory>> retained,
         inferbridge::native_harness::ResourceLifetimeDomainPtr lifetime)
         :owner_(std::move(owner)),submission_(std::move(submission)),
          retained_(std::move(retained)),
@@ -99,7 +99,9 @@ public:
     void cancel()override{cancelled_.store(true);}
 private:
     std::shared_ptr<ExternalGpu> owner_;
-    VulkanSubmission submission_;std::vector<std::shared_ptr<StreamEntry>> retained_;
+    VulkanSubmission submission_;
+    // Outlives a stream reset.
+    std::vector<std::shared_ptr<TemporalHistory>> retained_;
     inferbridge::native_harness::ResourceLifetimeDomainPtr lifetime_;
     std::atomic<bool> cancelled_{false};
 };
@@ -189,8 +191,8 @@ public:
             VulkanSemaphore signal=context_.import_d3d12_fence(
                 reinterpret_cast<void*>(request.signal_fence_handle),
                 request.signal_fence_value);
-            std::vector<std::shared_ptr<StreamEntry>> retained;
-            VulkanSubmission submission = context_.segmented_batch_async(
+            std::vector<std::shared_ptr<TemporalHistory>> retained;
+            VulkanSubmission submission = context_.sequence_async(
                 std::move(wait), std::move(signal), [&] {
                     const std::uint32_t size = request.process_resolution;
                     VulkanBuffer image = context_.create_device_buffer(
@@ -229,8 +231,8 @@ public:
                     selected.insert(selected.end(),cache_.begin()+tail,cache_.end());
                     std::shared_ptr<StreamEntry> current;
                     FeatureMap depth=run(selected,current);
-                    retained=selected;
-                    retained.push_back(current);
+                    for (const TemporalFrameCache& module : current->modules)
+                        retained.push_back(module.slot->history());
                     cache_.push_back(current); ++stream_id_;
                     if(stream_id_+32>42) cache_.erase(cache_.begin()+1);
                     io_.resize_depth(

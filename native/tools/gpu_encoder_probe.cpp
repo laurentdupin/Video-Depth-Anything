@@ -50,7 +50,8 @@ int main(int argc, char** argv) {
         vda_native::GpuModel weights(model_file, context);
         vda_native::VulkanOperators operators(context);
         vda_native::VdaGpuEncoder encoder(
-            context, weights, operators);
+            context, weights, operators,
+            vda_native::model_config(VDA_MODEL_VITS_RELATIVE_32_FRAMES));
         vda_native::VulkanBuffer image =
             context.create_device_buffer(input.size() * sizeof(float));
         context.upload(

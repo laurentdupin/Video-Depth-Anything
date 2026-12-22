@@ -43,18 +43,19 @@ private:
         EncoderOutput&& encoded,
         const std::vector<const TemporalFrameCache*>* history,
         TemporalFrameCache* const* output_cache);
-    void select_convolution_block();
     const VulkanBuffer& selected_weight(const std::string& name) const;
 
     FeatureMap conv(
-        FeatureMap&& input,
+        const FeatureMap& input,
         const std::string& weight,
         const std::string& bias,
         std::uint32_t output_channels,
         std::uint32_t kernel,
         std::uint32_t stride,
         std::uint32_t padding,
-        bool has_bias);
+        bool has_bias,
+        std::uint32_t activation = 0,
+        const VulkanBuffer* residual = nullptr);
     FeatureMap residual_unit(
         FeatureMap&& input,
         const std::string& prefix);
@@ -73,8 +74,6 @@ private:
     std::uint32_t project_channels_[4]{};
     VulkanBuffer zero_bias_;
     std::unique_ptr<TemporalGpu> temporal_;
-    bool convolution_block_selected_ = false;
-    bool convolution_block8_ = false;
     bool convolution_half_weight_ = false;
 };
 
